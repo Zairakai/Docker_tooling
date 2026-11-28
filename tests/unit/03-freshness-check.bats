@@ -107,3 +107,92 @@ JSON
   [[ "$status" -eq 0 ]]
   [[ "$(declare -F close_resolved)" == "close_resolved" ]]
 }
+
+# pins of the Dockerfile
+# ================
+
+write_pins_dockerfile() {
+  cat >"${BATS_TEST_TMPDIR}/Dockerfile" <<'DOCKERFILE'
+ARG REDIS_VERSION=6.3.0
+ARG PHPDOCUMENTOR_VERSION=3.10.0
+RUN apk add --no-cache \
+  git=2.52.0-r0 \
+  g++=14.2.0-r1 \
+  libstdc++=14.2.0-r1 \
+  && pecl install redis-${REDIS_VERSION} \
+  && curl -sL "https://github.com/phpDocumentor/phpDocumentor/releases/download/v${PHPDOCUMENTOR_VERSION}/p.phar"
+RUN apk add curl=8.5.0-r0
+ENV FOO=1.2.3-r1x
+DOCKERFILE
+}
+
+@test "pins_from_dockerfile lists the pecl, github and apk pins" {
+  use_script
+  write_pins_dockerfile
+  run pins_from_dockerfile "${BATS_TEST_TMPDIR}/Dockerfile"
+  [[ "${output}" == *"pecl redis 6.3.0 REDIS_VERSION"* ]]
+  [[ "${output}" == *"github phpDocumentor/phpDocumentor 3.10.0 PHPDOCUMENTOR_VERSION"* ]]
+  [[ "${output}" == *"apk git 2.52.0-r0 -"* ]]
+  [[ "${output}" == *"apk g++ 14.2.0-r1 -"* ]]
+  [[ "${output}" == *"apk curl 8.5.0-r0 -"* ]]
+  [[ "${output}" != *"FOO"* ]]
+}
+
+@test "pins_from_dockerfile is empty for a Dockerfile without pins" {
+  use_script
+  printf 'FROM alpine\nRUN apk add git\n' >"${BATS_TEST_TMPDIR}/Dockerfile"
+  run pins_from_dockerfile "${BATS_TEST_TMPDIR}/Dockerfile"
+  [[ "${status}" -eq 0 ]]
+  [[ -z "${output}" ]]
+}
+
+@test "apply_pin changes an apk pin and keeps the packages with a longer name" {
+  use_script
+  write_pins_dockerfile
+  apply_pin "${BATS_TEST_TMPDIR}/Dockerfile" apk g++ 14.3.0-r0
+  apply_pin "${BATS_TEST_TMPDIR}/Dockerfile" apk git 2.53.0-r0
+  run cat "${BATS_TEST_TMPDIR}/Dockerfile"
+  [[ "${output}" == *"g++=14.3.0-r0"* ]]
+  [[ "${output}" == *"git=2.53.0-r0"* ]]
+  [[ "${output}" == *"libstdc++=14.2.0-r1"* ]]
+}
+
+@test "apply_pin changes the ARG of a pecl or github pin" {
+  use_script
+  write_pins_dockerfile
+  apply_pin "${BATS_TEST_TMPDIR}/Dockerfile" pecl redis 6.4.0 REDIS_VERSION
+  apply_pin "${BATS_TEST_TMPDIR}/Dockerfile" github x/y 4.0.0 PHPDOCUMENTOR_VERSION
+  run cat "${BATS_TEST_TMPDIR}/Dockerfile"
+  [[ "${output}" == *"ARG REDIS_VERSION=6.4.0"* ]]
+  [[ "${output}" == *"ARG PHPDOCUMENTOR_VERSION=4.0.0"* ]]
+}
+
+@test "apkindex_version takes the highest version of the exact package" {
+  use_script
+  run bash -c "source '${SCRIPT}'; printf 'P:git\nV:2.50.0-r0\n\nP:git\nV:2.52.0-r0\n\nP:gitk\nV:9.9-r0\n' | apkindex_version git"
+  [[ "${output}" == "2.52.0-r0" ]]
+}
+
+@test "apkindex_version is empty for an unknown package" {
+  use_script
+  run bash -c "source '${SCRIPT}'; printf 'P:git\nV:2.50.0-r0\n' | apkindex_version nope"
+  [[ -z "${output}" ]]
+}
+
+@test "is_bump_unreleased is true for a bump that no tag contains" {
+  use_script
+  run bash -c "source '${SCRIPT}'; echo 'abc chore(deps): bump the pinned versions' | is_bump_unreleased def"
+  [[ "${status}" -eq 0 ]]
+  run bash -c "source '${SCRIPT}'; echo \"abc Merge branch 'chore/bump-pins-20261129' into 'main'\" | is_bump_unreleased def"
+  [[ "${status}" -eq 0 ]]
+}
+
+@test "is_bump_unreleased is false for the commit of the tag or another change" {
+  use_script
+  run bash -c "source '${SCRIPT}'; echo 'abc chore(deps): bump the pinned versions' | is_bump_unreleased abc"
+  [[ "${status}" -ne 0 ]]
+  run bash -c "source '${SCRIPT}'; echo 'abc feat(php): add jq' | is_bump_unreleased def"
+  [[ "${status}" -ne 0 ]]
+  run bash -c "source '${SCRIPT}'; printf '' | is_bump_unreleased def"
+  [[ "${status}" -ne 0 ]]
+}

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Freshness check of a published image against its upstream base image.
+# Freshness check of a published image against its upstream base image and
+# against the versions pinned in its Dockerfile.
 #
 # Level 1 (always): ntfy alert, once per new upstream version.
 # Level 2 (always): one GitLab issue per new upstream version, never duplicated.
@@ -9,6 +10,14 @@ set -euo pipefail
 #   normal tag pipeline (build, scan, promote). The tag is the upstream version
 #   (8.4.28), or that version with a revision (8.4.28-1) when it is already tagged.
 # The open issues of the check are closed, with a note, once the image is up to date.
+#
+# The pins of the Dockerfile are followed in the same run: PECL extensions
+# (`pecl install name-${ARG}`), GitHub releases (a release URL built from
+# `${ARG}`) and apk packages (`name=version-rN`). A newer pin opens an issue, an
+# ntfy alert and, with AUTO_REBUILD=true, a merge request to main that merges
+# by itself once its pipeline passes. The next run tags the release (the base
+# version with a revision: 8.4.28-1) because the Dockerfile has a bump on main
+# that no tag contains yet.
 #
 # A new upstream version waits COOLDOWN_DAYS before it is used, so a release
 # that is too fresh cannot break the images. A fixable CRITICAL or HIGH finding
@@ -87,6 +96,66 @@ fixable_count() {
          | length' "$1"
 }
 
+# Pinned versions of a Dockerfile, one per line: "type name version arg".
+# The arg is the ARG that holds the version, "-" for an apk package.
+pins_from_dockerfile() {
+  local file="$1" name arg value
+  while read -r name arg; do
+    [[ -n "${name}" ]] || continue
+    value=$(grep -m1 -E "^ARG ${arg}=" "${file}" | cut -d= -f2-)
+    echo "pecl ${name} ${value} ${arg}"
+  done < <(grep -oE 'pecl install [a-z0-9_]+-\$\{[A-Z_]+\}' "${file}" \
+    | sed -E 's/pecl install ([a-z0-9_]+)-\$\{([A-Z_]+)\}/\1 \2/' | sort -u)
+  while read -r name arg; do
+    [[ -n "${name}" ]] || continue
+    value=$(grep -m1 -E "^ARG ${arg}=" "${file}" | cut -d= -f2-)
+    echo "github ${name} ${value} ${arg}"
+  done < <(grep -oE 'github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/v?\$\{[A-Z_]+\}' "${file}" \
+    | sed -E 's|github\.com/([^/]+/[^/]+)/releases/download/v?\$\{([A-Z_]+)\}|\1 \2|' | sort -u)
+  grep -oE '[a-z0-9][a-z0-9+._-]*=[0-9][A-Za-z0-9+._~]*-r[0-9]+' "${file}" \
+    | sort -u | while IFS='=' read -r name value; do
+    echo "apk ${name} ${value} -"
+  done || true
+}
+
+# Version of an apk package in an APKINDEX read on stdin (the highest one).
+apkindex_version() {
+  awk -v pkg="$1" 'BEGIN { RS = ""; FS = "\n" }
+    {
+      name = ""; version = ""
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^P:/) name = substr($i, 3)
+        if ($i ~ /^V:/) version = substr($i, 3)
+      }
+      if (name == pkg) print version
+    }' | sort -V | tail -n1
+}
+
+# Replace a pin in a Dockerfile: type name new-version arg (see pins_from_dockerfile).
+apply_pin() {
+  local file="$1" type="$2" name="$3" new="$4" arg="${5:--}" escaped
+  case "${type}" in
+    pecl | github)
+      sed -i -E "s|^(ARG ${arg}=).*|\1${new}|" "${file}"
+      ;;
+    apk)
+      escaped=$(printf '%s' "${name}" | sed 's/[.+]/\\&/g')
+      sed -i -E "s#(^|[^a-z0-9+._-])(${escaped})=[0-9][A-Za-z0-9+._~]*-r[0-9]+#\1\2=${new}#g" "${file}"
+      ;;
+  esac
+}
+
+# Subject of the unreleased bump: the commits of main that changed the
+# Dockerfile since the last tag are read as "id subject" lines on stdin, and
+# the id of the commit of the tag is $1. True when the newest one is a bump.
+is_bump_unreleased() {
+  local tag_commit="$1" id subject
+  read -r id subject || return 1
+  [[ -n "${id}" && "${id}" != "${tag_commit}" ]] || return 1
+  [[ "${subject}" == "chore(deps): bump"* \
+    || "${subject}" == "Merge branch 'chore/bump-pins"* ]]
+}
+
 # --- Actions (need the network, not unit tested) -------------------------------
 
 image_env() {
@@ -136,7 +205,7 @@ create_issue() {
 # Close the open issues of this check: the published image is up to date, nothing is left to do.
 # A refusal of the token never stops the check.
 close_resolved() {
-  local prefix="Rebuild ${IMAGE_LABEL} image: " iid
+  local prefix="${1:-Rebuild ${IMAGE_LABEL} image: }" iid
   while read -r iid; do
     [[ -n "${iid}" ]] || continue
     gl --request POST --data-urlencode "body=The freshness check (${CI_PIPELINE_URL}) finds the ${IMAGE_LABEL} image up to date: nothing is left to rebuild." \
@@ -152,21 +221,179 @@ close_resolved() {
 
 # Signed tag on the current commit, pushed with the token. Git over HTTP wants
 # Basic authentication: a PRIVATE-TOKEN header is not accepted there.
-push_signed_tag() {
-  local tag="$1" message="$2" key auth
+setup_signing() {
+  local key
   printf '%s' "${GPG_PRIVATE_KEY_B64}" | base64 -d | gpg --batch --quiet --import
   key=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ {print $10; exit}')
   git config user.name "${RELEASE_SIGNER_NAME}"
   git config user.email "${RELEASE_SIGNER_EMAIL}"
   git config user.signingkey "${key}"
   git config gpg.program gpg
+}
+
+# Git over HTTP wants Basic authentication, not a PRIVATE-TOKEN header.
+git_push() {
+  local auth
+  auth=$(printf 'oauth2:%s' "${FRESHNESS_TOKEN:-${GITLAB_TOKEN:-}}" | base64 | tr -d '\n')
+  git -c "http.extraHeader=Authorization: Basic ${auth}" \
+    push "${CI_SERVER_URL}/${CI_PROJECT_PATH}.git" "$@"
+}
+
+push_signed_tag() {
+  local tag="$1" message="$2"
+  setup_signing
   # The runner reuses its clone: drop a local tag left by an earlier failed run.
   # The remote was checked by the caller, so this tag does not exist there.
   git tag -d "${tag}" >/dev/null 2>&1 || true
   git tag -s "${tag}" -m "${message}"
-  auth=$(printf 'oauth2:%s' "${FRESHNESS_TOKEN:-${GITLAB_TOKEN:-}}" | base64 | tr -d '\n')
-  git -c "http.extraHeader=Authorization: Basic ${auth}" \
-    push "${CI_SERVER_URL}/${CI_PROJECT_PATH}.git" "refs/tags/${tag}"
+  git_push "refs/tags/${tag}"
+}
+
+# Latest stable version of a pin: type name.
+latest_pin() {
+  case "$1" in
+    pecl)
+      curl -fsS -m 15 "https://pecl.php.net/rest/r/${2}/stable.txt"
+      ;;
+    github)
+      curl -fsS -m 15 "https://api.github.com/repos/${2}/releases/latest" \
+        | jq -r '.tag_name | ltrimstr("v")'
+      ;;
+    apk)
+      apkindex_version "$2" <"${APKINDEX_FILE}"
+      ;;
+  esac
+}
+
+# The APKINDEX of the Alpine release of an image, main and community: the
+# apk packages are looked up there. Image in $1, output file in $2.
+fetch_apkindex() {
+  local release repo
+  release=$(crane export "$1" - 2>/dev/null \
+    | tar -xOf - etc/alpine-release 2>/dev/null | cut -d. -f1,2 || true)
+  [[ -n "${release}" ]] || return 1
+  : >"$2"
+  for repo in main community; do
+    curl -fsS -m 120 \
+      "https://dl-cdn.alpinelinux.org/alpine/v${release}/${repo}/x86_64/APKINDEX.tar.gz" \
+      | tar -xzO APKINDEX >>"$2"
+    echo >>"$2"
+  done
+}
+
+# The pins of a Dockerfile that have a newer release, as "type name current
+# latest arg" lines.
+pin_updates() {
+  local file="$1" type name current arg latest
+  while read -r type name current arg; do
+    [[ -n "${current}" ]] || continue
+    latest=$(latest_pin "${type}" "${name}") || latest=""
+    if [[ -z "${latest}" ]]; then
+      echo "No release found for ${type} ${name}." >&2
+      continue
+    fi
+    if version_gt "${latest}" "${current}"; then
+      echo "${type} ${name} ${current} ${latest} ${arg}"
+    fi
+  done < <(pins_from_dockerfile "${file}")
+}
+
+# True when the commits of main that changed the Dockerfile since the last tag
+# start with a bump of the pins.
+bump_unreleased() {
+  local created tag_commit
+  read -r created tag_commit < <(
+    gl "${API}/repository/tags?per_page=1&order_by=updated&sort=desc" \
+      | jq -r '.[0] | "\(.commit.created_at) \(.commit.id)"'
+  )
+  [[ -n "${created}" && "${created}" != "null" ]] || return 1
+  gl --get --data-urlencode "since=${created}" \
+    --data "ref_name=main&path=Dockerfile&per_page=1" \
+    "${API}/repository/commits" \
+    | jq -r '.[0] | select(.) | "\(.id) \(.title)"' \
+    | is_bump_unreleased "${tag_commit}"
+}
+
+# An open merge request of a bump already exists.
+bump_mr_open() {
+  gl --get --data-urlencode "search=chore(deps): bump" \
+    --data "state=opened&in=title" "${API}/merge_requests" \
+    | jq -e 'length > 0' >/dev/null
+}
+
+# Bump the pins on a branch, open a merge request to main and let it merge by
+# itself once its pipeline passes. The updates are on stdin.
+open_bump_mr() {
+  local branch type name current latest arg list="" iid
+  branch="chore/bump-pins-$(date -u +%Y%m%d)"
+  setup_signing
+  git checkout -q -B "${branch}"
+  while read -r type name current latest arg; do
+    apply_pin Dockerfile "${type}" "${name}" "${latest}" "${arg}"
+    list+="- ${name}: ${current} to ${latest}"$'\n'
+  done
+  git add Dockerfile
+  git commit -S -q -m "chore(deps): bump the pinned versions" -m "${list}"
+  git_push "${branch}"
+  iid=$(gl --request POST "${API}/merge_requests" \
+    --data-urlencode "source_branch=${branch}" \
+    --data-urlencode "target_branch=main" \
+    --data-urlencode "title=chore(deps): bump the pinned versions" \
+    --data-urlencode "description=## Summary
+
+Bumps the pinned versions of the Dockerfile to their latest release:
+
+${list}
+Opened by the freshness check (${CI_PIPELINE_URL}). It merges by itself once the pipeline passes; the next run tags the release.
+
+## Not validated
+
+- The pipeline of this request has not run yet." \
+    --data "remove_source_branch=true&squash=false" | jq -r '.iid')
+
+  for _ in 1 2 3 4 5 6; do
+    if gl --request PUT --data "merge_when_pipeline_succeeds=true" \
+      "${API}/merge_requests/${iid}/merge" >/dev/null 2>&1; then
+      echo "Merge request !${iid} set to merge by itself."
+      return 0
+    fi
+    sleep 10
+  done
+  echo "Merge request !${iid} could not be set to merge by itself."
+}
+
+# What to do with the newer pins: the issue, the alert, and the merge request.
+handle_pin_updates() {
+  local updates="$1" auto="$2" title list url
+  list=$(awk '{print $2 " " $4}' <<<"${updates}" | paste -sd, | sed 's/,/, /g')
+  title="Update ${IMAGE_LABEL} pins: ${list}"
+  if ! issue_exists "${title}"; then
+    url=$(create_issue "${title}" "Newer releases of the pinned versions:
+
+$(awk '{print "- " $2 ": " $3 " to " $4}' <<<"${updates}")
+
+Automatic merge request: ${auto}
+
+Pipeline: ${CI_PIPELINE_URL}" "Kind::Chore,Area::CI/CD,Automated")
+    echo "Issue created: ${url}"
+    notify "${IMAGE_LABEL} image: pins to update" "${list}. ${url}"
+  else
+    echo "Issue already open: ${title}"
+  fi
+  if [[ "${auto}" != true ]]; then
+    echo "AUTO_REBUILD is off: bump the pins by hand."
+    return 0
+  fi
+  if bump_mr_open; then
+    echo "A bump merge request is already open."
+    return 0
+  fi
+  if ! main_is_green; then
+    echo "Last pipeline of main is not green: no automatic bump."
+    return 0
+  fi
+  open_bump_mr <<<"${updates}"
+  notify "${IMAGE_LABEL} image: pins merge request" "${list}."
 }
 
 main() {
@@ -175,6 +402,15 @@ main() {
   local upstream="${UPSTREAM_IMAGE:-}"
   [[ -n "${upstream}" ]] || upstream=$(upstream_from_dockerfile Dockerfile)
   API="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}"
+
+  APKINDEX_FILE=$(mktemp)
+  if ! fetch_apkindex "${upstream}" "${APKINDEX_FILE}"; then
+    echo "No Alpine index for ${upstream}: the apk pins are not checked."
+    : >"${APKINDEX_FILE}"
+  fi
+  local updates
+  updates=$(pin_updates Dockerfile)
+  [[ -z "${updates}" ]] || echo "Newer pins:"$'\n'"${updates}"
 
   local up_cfg pub_cfg up_ver pub_ver up_created pub_created
   up_cfg=$(crane config "${upstream}")
@@ -200,15 +436,28 @@ main() {
   elif ((fixable > 0)) && [[ "$(iso_to_epoch "${up_created}")" -gt "$(iso_to_epoch "${pub_created}")" ]]; then
     reason="refreshed base image with ${fixable} fixable finding(s)"
   fi
-  if [[ -z "${reason}" ]]; then
+  # A bump of the pins on main that no tag contains yet is a release to tag.
+  local bump_release=false
+  if [[ -z "${reason}" && -z "${updates}" ]] && bump_unreleased; then
+    reason="pins bumped on main, not released yet"
+    bump_release=true
+  fi
+  if [[ -z "${reason}" && -z "${updates}" ]]; then
     echo "Up to date, nothing to do."
     close_resolved
+    close_resolved "Update ${IMAGE_LABEL} pins: "
+    return 0
+  fi
+  if [[ -n "${updates}" ]]; then
+    handle_pin_updates "${updates}" "${auto}"
+  fi
+  if [[ -z "${reason}" ]]; then
     return 0
   fi
 
   local urgent=false eligible=false
   ((fixable > 0)) && urgent=true
-  if [[ "${urgent}" == true ]] || ((age >= cooldown)); then
+  if [[ "${urgent}" == true || "${bump_release}" == true ]] || ((age >= cooldown)); then
     eligible=true
   fi
 
@@ -241,6 +490,10 @@ Pipeline: ${CI_PIPELINE_URL}"
   fi
   if [[ "${auto}" != true ]]; then
     echo "AUTO_REBUILD is off: tag the release by hand."
+    return 0
+  fi
+  if [[ -n "${updates}" && "${urgent}" != true ]]; then
+    echo "Pins are being bumped: the tag waits for the merge request."
     return 0
   fi
   if ! main_is_green; then

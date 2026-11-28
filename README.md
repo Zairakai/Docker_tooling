@@ -136,12 +136,16 @@ bash tools/zairakai/.gitlab/scripts/security-scan.sh zairakai/my-image v1.0.0
 2. one GitLab issue per new upstream version, never duplicated, closed with a note once the image is up to date;
 3. with `AUTO_REBUILD=true` only, a signed tag on `main`, which starts the normal tag pipeline (build, scan, promote).
 
+The same run follows the versions pinned in the Dockerfile: PECL extensions (`pecl install name-${ARG}`), GitHub releases (a release URL built from `${ARG}`) and apk packages (`name=version-rN`, looked up in the APKINDEX of the Alpine release of the base image). A newer pin opens an issue and an ntfy alert; with `AUTO_REBUILD=true` it also opens a signed `chore(deps): bump the pinned versions` merge request to `main`, which merges by itself once its pipeline passes. The next run tags the release, because `main` then holds a bump that no tag contains: the version of the base image with a revision (`8.4.28-1`). The pins wait for no cooldown: the pipeline of the merge request is the check.
+
 A new upstream version waits `COOLDOWN_DAYS` (3 by default) before it is used, so a release that is too fresh cannot break the images. A fixable CRITICAL or HIGH finding on the published image skips the wait.
 
 ```bash
 # Usage in a scheduled pipeline
 bash tools/zairakai/.gitlab/scripts/freshness-check.sh
 ```
+
+The token (`FRESHNESS_TOKEN`) needs the rights to read and write the repository (branches, tags), the merge requests, the issues and the pipelines.
 
 Required environment: `VERSION_ENV` (`PHP_VERSION`, `NODE_VERSION`), `PUBLISHED_IMAGE`, `AUDIT_JSON` and `IMAGE_LABEL`; `UPSTREAM_IMAGE` is read from the Dockerfile when empty. Optional: `COOLDOWN_DAYS`, `AUTO_REBUILD`, `NTFY_URL`, `ISSUE_ASSIGNEE_ID`. Token: `FRESHNESS_TOKEN`, else `GITLAB_TOKEN`.
 
