@@ -3,9 +3,8 @@
 bats_require_minimum_version 1.5.0
 load "../helpers/common"
 
-# =============================================================================
 # MARKDOWNLINT.SH - Validation de la documentation Markdown
-# =============================================================================
+# ================
 
 @test "markdownlint.sh exists and is executable" {
     echo $PROJECT_ROOT
@@ -19,9 +18,8 @@ load "../helpers/common"
   [[ "$output" =~ ^#!/ ]]
 }
 
-# =============================================================================
 # SHELLCHECK.SH - Validation des scripts shell
-# =============================================================================
+# ================
 
 @test "shellcheck.sh exists and is executable" {
   [[ -f "${PROJECT_ROOT}/scripts/shellcheck.sh" ]]
