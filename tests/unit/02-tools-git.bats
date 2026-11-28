@@ -3,9 +3,8 @@
 bats_require_minimum_version 1.5.0
 load "../helpers/common"
 
-# =============================================================================
 # GIT MAINTENANCE SCRIPTS - Nettoyage et mise à jour
-# =============================================================================
+# ================
 
 @test "git-cleanup.sh exists and is executable" {
   [[ -f "${PROJECT_ROOT}/scripts/git-cleanup.sh" ]]
@@ -27,9 +26,8 @@ load "../helpers/common"
   [[ "$output" =~ ^#!/ ]]
 }
 
-# =============================================================================
 # INSTALLATION SCRIPTS - Outils de développement
-# =============================================================================
+# ================
 
 @test "install-bats.sh exists and is executable" {
   [[ -f "${PROJECT_ROOT}/scripts/install-bats.sh" ]]
