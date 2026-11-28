@@ -7,8 +7,8 @@ load "../helpers/common"
 # ================
 
 @test "markdownlint.sh exists and is executable" {
-    echo $PROJECT_ROOT
-    pwd
+  echo $PROJECT_ROOT
+  pwd
   [[ -f "${PROJECT_ROOT}/scripts/markdownlint.sh" ]]
   [[ -x "${PROJECT_ROOT}/scripts/markdownlint.sh" ]]
 }
