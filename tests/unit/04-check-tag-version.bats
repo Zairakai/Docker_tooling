@@ -1,6 +1,7 @@
 #!/usr/bin/env bats
 
 bats_require_minimum_version 1.5.0
+load "../helpers/common"
 
 # check-tag-version.sh - tag of a base image release
 # ================
